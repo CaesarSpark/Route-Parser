@@ -1,71 +1,101 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Text.RegularExpressions;
 using Route_Parser.Entity;
 using UglyToad.PdfPig;
 using ClosedXML.Excel;
 using System.Text;
 
-var pdfPath = "route.pdf";
-var waypoints = ParseRoutePdf(pdfPath);
-
-if (waypoints.Count > 0)
-{
-    double runningTotal = 0;
-    for (int i = waypoints.Count - 1; i >= 0; i--)
-    {
-        runningTotal += waypoints[i].DMG;
-        waypoints[i].DTG = Math.Round(runningTotal, 2);
-    }
-
-    ExportToExcel(waypoints, "Voyage_Plan_Final.xlsx");
-    Console.WriteLine($"Успех! Данные выровнены. Обработано {waypoints.Count} точек.");
+string exeDirectory = AppDomain.CurrentDomain.BaseDirectory;
+string pdfPath = "";
+if (args.Length > 0 && File.Exists(args[0])) pdfPath = args[0];
+else {
+    var pdfFiles = Directory.GetFiles(AppDomain.CurrentDomain.BaseDirectory, "*.pdf");
+    if (pdfFiles.Length > 0) pdfPath = pdfFiles[0];
 }
 
-static List<Waypoint> ParseRoutePdf(string path)
-{
-    var result = new List<Waypoint>();
-    var sb = new StringBuilder();
+if (string.IsNullOrEmpty(pdfPath)) {
+    Console.WriteLine("PDF not found!");
+    Console.ReadKey();
+    return;
+}
 
-    using (var pdf = PdfDocument.Open(path))
+try {
+    var (waypoints, routeName) = ParseRoutePdf(pdfPath);
+
+    if (waypoints.Count > 0) {
+        double runningTotal = 0;
+        for (int i = waypoints.Count - 1; i >= 0; i--) {
+            runningTotal += waypoints[i].DMG;
+            waypoints[i].DTG = Math.Round(runningTotal, 2);
+        }
+
+        string sanitizedName = SanitizeFileName(routeName ?? "Voyage_Plan");
+        string excelPath = Path.Combine(exeDirectory, sanitizedName + ".xlsx");
+
+        ExportToExcel(waypoints, excelPath);
+    }
+}
+catch (Exception ex) 
+{
+    Console.WriteLine($"Error: {ex.Message}");
+}
+Console.WriteLine("Press any button...");
+Console.ReadKey();
+
+static (List<Waypoint> list, string? name) ParseRoutePdf(string path) 
+{
+    var list = new List<Waypoint>();
+    var sb = new StringBuilder();
+    using (var pdf = PdfDocument.Open(path)) 
     {
-        foreach (var page in pdf.GetPages())
+        foreach (var page in pdf.GetPages()) 
         {
-            string pageText = Regex.Replace(page.Text, @"\s+", " ");
-            sb.Append(pageText).Append(" ");
+            sb.Append(Regex.Replace(page.Text, @"\s+", " ")).Append(" ");
         }
     }
 
     string fullText = sb.ToString();
-    var wpBlocks = Regex.Split(fullText, @"(?=WP\d+:)");
 
-    foreach (var block in wpBlocks)
+    string? routeName = null;
+    var nameMatch = Regex.Match(fullText, @"Route\s+name:\s*(.*?)(?=\s*Description|DTA:|$)");
+    if (nameMatch.Success) 
     {
+        routeName = nameMatch.Groups[1].Value.Trim();
+    }
+
+    var wpBlocks = Regex.Split(fullText, @"(?=WP\d+:)");
+    foreach (var block in wpBlocks) {
         if (!block.Contains("WP")) continue;
         var wp = new Waypoint();
         
-        var numberMatch = Regex.Match(block, @"WP(\d+):");
-        if (numberMatch.Success) wp.Number = int.Parse(numberMatch.Groups[1].Value);
+        var nMatch = Regex.Match(block, @"WP(\d+):");
+        if (nMatch.Success) wp.Number = int.Parse(nMatch.Groups[1].Value);
 
-        var coordMatch = Regex.Match(block, @"(\d{1,2})°(\d{1,2}\.\d+)'([NS])\s+(\d{1,3})°(\d{1,2}\.\d+)'([EW])");
-        if (coordMatch.Success)
-        {
-            wp.Latitude = FormatCoord(coordMatch.Groups[1].Value, coordMatch.Groups[2].Value, coordMatch.Groups[3].Value, false);
-            wp.Longitude = FormatCoord(coordMatch.Groups[4].Value, coordMatch.Groups[5].Value, coordMatch.Groups[6].Value, true);
-        }
-        else continue;
+        var cMatch = Regex.Match(block, @"(\d{1,2})°(\d{1,2}\.\d+)'([NS])\s+(\d{1,3})°(\d{1,2}\.\d+)'([EW])");
+        if (cMatch.Success) {
+            wp.Latitude = FormatCoord(cMatch.Groups[1].Value, cMatch.Groups[2].Value, cMatch.Groups[3].Value, false);
+            wp.Longitude = FormatCoord(cMatch.Groups[4].Value, cMatch.Groups[5].Value, cMatch.Groups[6].Value, true);
+        } else continue;
 
-        var remarksMatch = Regex.Match(block, @"WP\d+:?\s*(.*?)(?=\d{1,2}°\d{1,2})");
-        if (remarksMatch.Success) wp.Remarks = remarksMatch.Groups[1].Value.Trim();
+        var remMatch = Regex.Match(block, @"WP\d+:?\s*(.*?)(?=\d{1,2}°\d{1,2})");
+        if (remMatch.Success) wp.Remarks = remMatch.Groups[1].Value.Trim();
 
         wp.Course = ExtractDouble(block, @"bearing:?\s*([\d.]+)");
         wp.DMG = ExtractDouble(block, @"distance:?\s*([\d.]+)");
         wp.PlannedSpeed = ExtractDouble(block, @"speed:?\s*([\d.]+)");
-
-        result.Add(wp);
+        list.Add(wp);
     }
-    return result;
+    return (list, routeName);
+}
+
+static string SanitizeFileName(string name) {
+    foreach (char c in Path.GetInvalidFileNameChars()) {
+        name = name.Replace(c, '_');
+    }
+    return name;
 }
 
 static string FormatCoord(string degStr, string minStr, string dir, bool isLon)
